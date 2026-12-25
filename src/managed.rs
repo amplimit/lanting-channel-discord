@@ -10,7 +10,8 @@
 //! Newer settings before the Discord side runs (no token yet, a token
 //! Discord refused, Discord not reachable) are tried at once. Once it runs,
 //! newer settings with the same token are only acknowledged, and a new
-//! token ends the adapter with an error, for systemd to start it again
+//! token (also with the same revision, as when it was withheld before) ends
+//! the adapter with exit code 75, for systemd to start it again
 //! (`Restart=always`): the new session is sent the new settings as it opens.
 
 use std::collections::VecDeque;
@@ -51,12 +52,41 @@ const FLUSH: Duration = Duration::from_secs(1);
 /// The longest error sent, in characters.
 const ERROR_CHARS: usize = 500;
 
-/// Whether the environment asks for managed mode: `LANTING_MANAGED=1`.
+/// The exit code that has systemd start the adapter again with the settings
+/// that changed: `EX_TEMPFAIL`, as the other adapters exit.
+pub const RESTART_CODE: u8 = 75;
+
+/// The chat app's settings changed under a running Discord side: the
+/// adapter exits with [`RESTART_CODE`] for systemd to start it with them.
+#[derive(Debug)]
+pub struct Restart {
+    pub revision: u64,
+}
+
+impl std::fmt::Display for Restart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the chat app's settings changed (revision {}): exiting for systemd to start the \
+             adapter with them",
+            self.revision
+        )
+    }
+}
+
+impl std::error::Error for Restart {}
+
+/// Whether the environment asks for managed mode: `LANTING_MANAGED` is `1`
+/// or `true`; `0`, `false` or empty is as if it were not set.
 pub fn requested(get: impl Fn(&str) -> Option<String>) -> Result<bool> {
-    match get(MANAGED).as_deref().map(str::trim) {
-        None | Some("" | "0" | "false") => Ok(false),
-        Some("1" | "true") => Ok(true),
-        Some(other) => bail!("{MANAGED} is {other:?}: set it to 1, or leave it out"),
+    let value = get(MANAGED).unwrap_or_default();
+    let value = value.trim();
+    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else if value == "1" || value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else {
+        bail!("{MANAGED} is {value:?}: set it to 1, or leave it out")
     }
 }
 
@@ -244,16 +274,125 @@ impl Reporter {
     }
 }
 
-/// `text` on one line, cut short, with each of `secrets` in it replaced.
+/// `text` on one line, cut short, with each of `secrets` in it replaced, as
+/// it is and percent-encoded or in base64, and anything shaped like a
+/// Discord bot token.
 fn redact(text: &str, secrets: &[String]) -> String {
     let mut text = text.replace(['\n', '\r'], " ");
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        text = text.replace(secret.as_str(), "[secret]");
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .flat_map(|s| encodings(s))
+        .collect();
+    // The longest first, so that no part of one is left of another.
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    for form in &forms {
+        text = text.replace(form.as_str(), "[secret]");
     }
+    let mut text = redact_shaped(&text);
     if text.chars().count() > ERROR_CHARS {
         text = text.chars().take(ERROR_CHARS).collect();
     }
     text
+}
+
+/// The ways `secret` may be written in an error: as it is, percent-encoded
+/// (upper and lower case), and in base64 (standard and URL-safe, padded and
+/// not), also as `Bot <secret>` is.
+fn encodings(secret: &str) -> Vec<String> {
+    let mut forms = vec![secret.to_string()];
+    forms.push(percent(secret, b"0123456789ABCDEF"));
+    forms.push(percent(secret, b"0123456789abcdef"));
+    for raw in [secret.to_string(), format!("Bot {secret}")] {
+        for alphabet in [BASE64, BASE64_URL] {
+            let encoded = base64(raw.as_bytes(), alphabet);
+            forms.push(encoded.trim_end_matches('=').to_string());
+            forms.push(encoded);
+        }
+    }
+    // Too short to be told from other text: only the secret itself.
+    forms.retain(|f| f == secret || f.len() >= 8);
+    forms
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn percent(text: &str, hex: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(hex[usize::from(b >> 4)]));
+            out.push(char::from(hex[usize::from(b & 0x0f)]));
+        }
+    }
+    out
+}
+
+fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| chunk.get(i).copied().unwrap_or(0));
+        let sextets = [
+            a >> 2,
+            ((a & 0x03) << 4) | (b >> 4),
+            ((b & 0x0f) << 2) | (c >> 6),
+            c & 0x3f,
+        ];
+        for (i, sextet) in sextets.into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(alphabet[usize::from(sextet)]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `text` with each run shaped like a Discord bot token replaced: the bot's
+/// id, a timestamp and an HMAC, in base64 and joined by dots. The gateway
+/// does not know the platform's tokens, so it cannot take out one it was
+/// not sent.
+fn redact_shaped(text: &str) -> String {
+    let token_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut kept = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !token_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && token_byte(bytes[i]) {
+            i += 1;
+        }
+        // Every byte of a run is ASCII, so its ends are char boundaries.
+        let run = &text[start..i];
+        let inner = run.trim_matches('.');
+        if looks_like_bot_token(inner) {
+            let from = start + (run.len() - run.trim_start_matches('.').len());
+            out.push_str(&text[kept..from]);
+            out.push_str("[secret]");
+            kept = from + inner.len();
+        }
+    }
+    out.push_str(&text[kept..]);
+    out
+}
+
+/// Three parts in a row, joined by dots, as long as a bot token's are.
+fn looks_like_bot_token(run: &str) -> bool {
+    let parts: Vec<&str> = run.split('.').collect();
+    parts.windows(3).any(|w| {
+        (18..=40).contains(&w[0].len()) && (5..=10).contains(&w[1].len()) && w[2].len() >= 25
+    })
 }
 
 /// The bot token of `settings`, or why there is none.
@@ -272,6 +411,16 @@ fn token_of(settings: &ChannelSettings) -> Result<String, String> {
         return Err("the bot token is not set: set it on the chat app's page".into());
     }
     Ok(token.to_string())
+}
+
+/// Whether `current` is to be run with in place of the settings of
+/// `revision`, run with `token`: newer ones, or the same revision with a bot
+/// token other than `token` (as a session sent it that the token was
+/// withheld from before).
+fn is_new(current: &ChannelSettings, revision: u64, token: Option<&str>) -> bool {
+    current.revision > revision
+        || (current.revision == revision
+            && token_of(current).is_ok_and(|t| Some(t.as_str()) != token))
 }
 
 /// Runs the adapter in managed mode until it ends: newer settings with
@@ -322,11 +471,13 @@ async fn take_token<P: Platform>(
     settings: &mut watch::Receiver<Option<ChannelSettings>>,
     status: &Reporter,
 ) -> Result<(String, u64, P::Ready)> {
-    let mut tried: Option<u64> = None;
+    let mut tried: Option<(u64, Option<String>)> = None;
     loop {
-        let current = next(settings, tried, status).await?;
-        tried = Some(current.revision);
-        let token = match token_of(&current) {
+        let last = tried.as_ref().map(|(r, t)| (*r, t.as_deref()));
+        let current = next(settings, last, status).await?;
+        let token = token_of(&current);
+        tried = Some((current.revision, token.clone().ok()));
+        let token = match token {
             Ok(token) => token,
             Err(why) => {
                 status.runs(current.revision, None);
@@ -344,7 +495,7 @@ async fn take_token<P: Platform>(
         loop {
             let checked = tokio::select! {
                 checked = platform.check(&token) => checked,
-                () = newer(settings, current.revision, status) => break,
+                () = newer(settings, current.revision, &token, status) => break,
             };
             match checked {
                 Checked::Taken(ready) => return Ok((token, current.revision, ready)),
@@ -374,7 +525,7 @@ async fn take_token<P: Platform>(
                     );
                     tokio::select! {
                         () = tokio::time::sleep(RETRY) => {}
-                        () = newer(settings, current.revision, status) => break,
+                        () = newer(settings, current.revision, &token, status) => break,
                     }
                 }
             }
@@ -382,11 +533,12 @@ async fn take_token<P: Platform>(
     }
 }
 
-/// The settings to try: the first, or the first newer than `tried`. Those
-/// sent again meanwhile (a session that opened since) get the last status.
+/// The settings to try: the first, or the first new beside those `tried`
+/// (their revision and token, see [`is_new`]). Those sent again meanwhile
+/// (a session that opened since) get the last status.
 async fn next(
     settings: &mut watch::Receiver<Option<ChannelSettings>>,
-    tried: Option<u64>,
+    tried: Option<(u64, Option<&str>)>,
     status: &Reporter,
 ) -> Result<ChannelSettings> {
     let mut waited = false;
@@ -399,7 +551,7 @@ async fn next(
         }
         let sent = settings.borrow_and_update().clone();
         if let Some(current) = sent {
-            if tried.is_none_or(|tried| current.revision > tried) {
+            if tried.is_none_or(|(revision, token)| is_new(&current, revision, token)) {
                 return Ok(current);
             }
             // Those seen already were answered.
@@ -411,11 +563,12 @@ async fn next(
     }
 }
 
-/// Once settings newer than `revision` came; those sent again meanwhile get
-/// the last status.
+/// Once settings new beside those of `revision`, tried with `token`, came;
+/// those sent again meanwhile get the last status.
 async fn newer(
     settings: &mut watch::Receiver<Option<ChannelSettings>>,
     revision: u64,
+    token: &str,
     status: &Reporter,
 ) {
     loop {
@@ -423,8 +576,11 @@ async fn newer(
             // No more: `next` says so.
             return;
         }
-        let sent = settings.borrow().as_ref().map(|s| s.revision);
-        if sent.is_some_and(|sent| sent > revision) {
+        let new = settings
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| is_new(s, revision, Some(token)));
+        if new {
             return;
         }
         status.again().await;
@@ -432,7 +588,8 @@ async fn newer(
 }
 
 /// While the Discord side runs with `token`: newer settings with the same
-/// token are acknowledged; with another one, or none, the adapter ends.
+/// token are acknowledged; with another one, or none, the adapter ends
+/// ([`Restart`]), as it does for the same revision with another token.
 async fn follow(
     settings: &mut watch::Receiver<Option<ChannelSettings>>,
     status: &Reporter,
@@ -447,18 +604,17 @@ async fn follow(
         let Some(current) = settings.borrow_and_update().clone() else {
             continue;
         };
-        if current.revision > revision {
+        if is_new(&current, revision, Some(token)) {
             if token_of(&current).ok().as_deref() != Some(token) {
                 info!(
                     revision = current.revision,
                     "managed: the chat app's settings changed; exiting for systemd to start \
                      the adapter with them"
                 );
-                bail!(
-                    "the chat app's settings changed (revision {}): exiting for systemd to \
-                     start the adapter with them",
-                    current.revision
-                );
+                return Err(Restart {
+                    revision: current.revision,
+                }
+                .into());
             }
             revision = current.revision;
             status.runs(revision, Some(token));
@@ -743,6 +899,15 @@ mod tests {
             // Older ones are not run with.
             session.settings(4, Some("two-SECRET-token")).await;
             session.expect(ChannelState::Connected, 5).await;
+            // The same revision with the token withheld, as a session over
+            // plain TCP gets it: the token run with is kept.
+            session
+                .send(serde_json::json!({
+                    "kind": "settings", "account_id": "sales", "revision": 5,
+                    "withheld": "the connection is neither loopback nor TLS"
+                }))
+                .await;
+            session.expect(ChannelState::Connected, 5).await;
             assert_eq!(mock.served.lock().unwrap().len(), 1);
             // The menu sent before the settings reached the Discord side.
             assert!(matches!(
@@ -750,8 +915,9 @@ mod tests {
                 Some(ChannelFrame::Commands(c)) if c.groups
             ));
 
-            // A new token: the adapter ends, for systemd to start it again.
-            session.settings(7, Some("two-SECRET-token")).await;
+            // Another token, even with the same revision: the adapter ends,
+            // for systemd to start it again.
+            session.settings(5, Some("two-SECRET-token")).await;
             session
         };
         let adapter = run(mock.clone(), config(&path));
@@ -763,8 +929,14 @@ mod tests {
                 s = &mut gateway, if session.is_none() => session = Some(s),
             }
         };
-        let error = format!("{:#}", ended.unwrap_err());
-        assert!(error.contains("revision 7"), "{error}");
+        let ended = ended.unwrap_err();
+        assert!(
+            matches!(
+                ended.downcast_ref::<Restart>(),
+                Some(Restart { revision: 5 })
+            ),
+            "{ended:#}"
+        );
         assert_eq!(mock.served.lock().unwrap().len(), 1);
         assert_eq!(
             *mock.checked.lock().unwrap(),
@@ -795,18 +967,27 @@ mod tests {
                 .await;
             let withheld = session.expect(ChannelState::Failed, 1).await;
             assert!(withheld.error.unwrap().contains("loopback"));
+            // The same revision, sent the token this time (a session the
+            // gateway sends it over): tried.
+            session.settings(1, Some("bad-SECRET-token")).await;
+            session.expect(ChannelState::Connecting, 1).await;
+            let refused = session.expect(ChannelState::AuthFailed, 1).await;
+            assert!(refused.error.unwrap().contains("refused"));
+            // Sent again, as to a new session: said again.
+            session.settings(1, Some("bad-SECRET-token")).await;
+            session.expect(ChannelState::AuthFailed, 1).await;
 
             session.settings(2, None).await;
             let missing = session.expect(ChannelState::Failed, 2).await;
             assert!(missing.error.unwrap().contains("not set"));
+            // Without a token again: said again, not tried.
+            session.settings(2, None).await;
+            session.expect(ChannelState::Failed, 2).await;
 
-            session.settings(3, Some("bad-SECRET-token")).await;
-            session.expect(ChannelState::Connecting, 3).await;
-            let refused = session.expect(ChannelState::AuthFailed, 3).await;
-            assert!(refused.error.unwrap().contains("refused"));
-            // Sent again, as to a new session: said again.
-            session.settings(3, Some("bad-SECRET-token")).await;
-            session.expect(ChannelState::AuthFailed, 3).await;
+            // The same revision with a token: tried.
+            session.settings(2, Some("bad-SECRET-token")).await;
+            session.expect(ChannelState::Connecting, 2).await;
+            session.expect(ChannelState::AuthFailed, 2).await;
 
             // An error naming the token says it as [secret].
             session.settings(4, Some("flaky-SECRET-token")).await;
@@ -830,6 +1011,7 @@ mod tests {
         assert_eq!(
             *mock.checked.lock().unwrap(),
             [
+                "bad-SECRET-token",
                 "bad-SECRET-token",
                 "flaky-SECRET-token",
                 "good-SECRET-token"
@@ -872,8 +1054,18 @@ mod tests {
         ];
         assert!(requested(env(&all)).unwrap());
         assert!(!requested(env(&[])).unwrap());
-        assert!(!requested(env(&[(MANAGED, "0")])).unwrap());
-        assert!(requested(env(&[(MANAGED, "yes")])).is_err());
+        for managed in ["1", "true", "TRUE", " True "] {
+            assert!(
+                requested(env(&[(MANAGED, managed)])).unwrap(),
+                "{managed:?}"
+            );
+        }
+        for not in ["", " ", "0", "false", "False"] {
+            assert!(!requested(env(&[(MANAGED, not)])).unwrap(), "{not:?}");
+        }
+        for wrong in ["yes", "2", "on", "no"] {
+            assert!(requested(env(&[(MANAGED, wrong)])).is_err(), "{wrong:?}");
+        }
 
         let read = Env::read(env(&all)).unwrap();
         assert_eq!(
@@ -907,5 +1099,58 @@ mod tests {
             "no [secret] or [secret]"
         );
         assert_eq!(redact(&"x".repeat(900), &secrets).len(), ERROR_CHARS);
+    }
+
+    #[test]
+    fn a_secret_is_taken_out_encoded_too() {
+        let secrets = vec!["ab+c/d=e?f&g".to_string()];
+        for written in [
+            "ab%2Bc%2Fd%3De%3Ff%26g",
+            "ab%2bc%2fd%3de%3ff%26g",
+            // base64 of the secret, standard and URL-safe, and of
+            // `Bot <secret>`, padded and not.
+            "YWIrYy9kPWU/ZiZn",
+            "YWIrYy9kPWU_ZiZn",
+            "Qm90IGFiK2MvZD1lP2YmZw==",
+            "Qm90IGFiK2MvZD1lP2YmZw",
+        ] {
+            assert_eq!(
+                redact(&format!("sent {written}."), &secrets),
+                "sent [secret]."
+            );
+        }
+        assert_eq!(
+            base64("\u{fb}\u{ff}token".as_bytes(), BASE64),
+            "w7vDv3Rva2Vu"
+        );
+        assert_eq!(base64(&[0xfb, 0xff], BASE64_URL), "-_8=");
+        assert_eq!(base64(b"a", BASE64), "YQ==");
+    }
+
+    #[test]
+    fn anything_shaped_like_a_bot_token_is_taken_out() {
+        // Made up as the test runs, so that no token is written in the
+        // source for secret scanners to find.
+        let token = [
+            base64(b"1086467355641995264", BASE64_URL),
+            "G".repeat(6),
+            "x".repeat(38),
+        ]
+        .map(|part| part.trim_end_matches('=').to_string())
+        .join(".");
+        assert!(looks_like_bot_token(&token), "{token}");
+        assert_eq!(
+            redact(&format!("Authorization: Bot {token}. Retried"), &[]),
+            "Authorization: Bot [secret]. Retried"
+        );
+        assert_eq!(redact(&format!("({token})"), &[]), "([secret])");
+        assert_eq!(redact(&format!("…{token}…"), &[]), "…[secret]…");
+        for kept in [
+            "could not reach discord.com: timed out",
+            "GET https://discord.com/api/v10/users/@me: 503",
+            "error sending request for url (https://cdn.discordapp.com/a.b.c)",
+        ] {
+            assert_eq!(redact(kept, &[]), kept);
+        }
     }
 }

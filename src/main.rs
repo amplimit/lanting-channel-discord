@@ -34,6 +34,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,7 +97,7 @@ const DEFAULT_CONFIG: &str = "/etc/lanting-channel-discord/config.toml";
 
 /// What `--capabilities` prints: managed mode (lanting issue #519), as the
 /// other adapters say it.
-const CAPABILITIES: &str = r#"{"managed": 1}"#;
+const CAPABILITIES: &str = r#"{"managed":1}"#;
 
 /// The id prefix of everything this adapter names: `discord:`.
 const PREFIX: &str = "discord:";
@@ -112,18 +113,26 @@ static SEES_ALL: AtomicBool = AtomicBool::new(false);
 static GATEWAY_GROUPS: AtomicBool = AtomicBool::new(false);
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     if cli.capabilities {
         println!("{CAPABILITIES}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     init_tracing();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if cli.config.is_none() && managed::requested(|name| std::env::var(name).ok())? {
-        return run_managed(&cli).await;
+        return match run_managed(&cli).await {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            // Not a failure: systemd starts it again with the new settings.
+            Err(e) if e.downcast_ref::<managed::Restart>().is_some() => {
+                warn!("{e:#}");
+                Ok(ExitCode::from(managed::RESTART_CODE))
+            }
+            Err(e) => Err(e),
+        };
     }
-    run_configured(&cli).await
+    run_configured(&cli).await.map(|()| ExitCode::SUCCESS)
 }
 
 /// With a config file: the bot token is the daemon's own.
