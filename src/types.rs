@@ -6,7 +6,8 @@
 //! lanting repo. If lanting extends `ChannelFrame`, this file gains the
 //! variant; if lanting changes a field name, this file matches. Pack
 //! version pins to the lanting spec version it was built against
-//! (currently v0.8 — channel API stabilises here).
+//! (currently v0.8 — channel API stabilises here). `Settings` and
+//! `Status` are those of lanting issue #519 (managed mode).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,69 @@ pub enum ChannelFrame {
     /// Gateway -> adapter, asked for with `writing=true` on the upgrade
     /// (lanting issue #325): a reply as it is being written.
     Writing(ChannelWriting),
+    /// Gateway -> adapter, asked for with `managed=true` on the upgrade
+    /// (lanting issue #519): the chat app's settings and secrets, right
+    /// after `Commands` and again whenever they change.
+    Settings(ChannelSettings),
+    /// Adapter -> gateway, in managed mode (lanting issue #519): how the
+    /// Discord side is doing.
+    Status(ChannelStatus),
+}
+
+/// The chat app's settings, as the gateway keeps them. Its secrets stay
+/// out of logs: [`std::fmt::Debug`] shows only their names.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelSettings {
+    pub account_id: String,
+    /// Greater in each one sent after, though not by one.
+    pub revision: u64,
+    /// The fields that are not secret: none for Discord.
+    #[serde(default)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The secrets that are set, by field: Discord's is `bot_token`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
+    /// Why the secrets were left out; `None` when they were sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelSettings")
+            .field("account_id", &self.account_id)
+            .field("revision", &self.revision)
+            .field("settings", &self.settings)
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("withheld", &self.withheld)
+            .finish()
+    }
+}
+
+/// How the Discord side is doing, for the chat app's page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelStatus {
+    pub account_id: String,
+    pub state: ChannelState,
+    /// What went wrong, for `auth_failed` and `failed`. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The revision of the settings the adapter runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelState {
+    /// Connecting to Discord, or connecting again.
+    Connecting,
+    /// Connected: messages come and go.
+    Connected,
+    /// Discord refused the bot token.
+    AuthFailed,
+    /// Anything else that keeps it from Discord.
+    Failed,
 }
 
 /// A reply as it is being written: shown in a message edited as it
@@ -236,4 +300,62 @@ pub enum ChannelMessageContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vcard: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_read_as_the_gateway_writes_them_and_keep_their_secret_out_of_debug() {
+        let frame: ChannelFrame = serde_json::from_str(
+            r#"{"kind":"settings","account_id":"sales","revision":7,"settings":{},
+                "secrets":{"bot_token":"MTIz.s3cr3t"}}"#,
+        )
+        .expect("settings");
+        let ChannelFrame::Settings(settings) = &frame else {
+            panic!("settings");
+        };
+        assert_eq!(settings.revision, 7);
+        assert_eq!(settings.secrets["bot_token"], "MTIz.s3cr3t");
+        let shown = format!("{frame:?}");
+        assert!(
+            !shown.contains("s3cr3t") && shown.contains("bot_token"),
+            "{shown}"
+        );
+
+        let withheld: ChannelFrame = serde_json::from_str(
+            r#"{"kind":"settings","account_id":"sales","revision":8,
+                "withheld":"the connection is neither loopback nor TLS"}"#,
+        )
+        .expect("withheld");
+        let ChannelFrame::Settings(withheld) = withheld else {
+            panic!("settings");
+        };
+        assert!(withheld.secrets.is_empty() && withheld.withheld.is_some());
+    }
+
+    #[test]
+    fn a_status_is_written_as_the_gateway_reads_it() {
+        let frame = ChannelFrame::Status(ChannelStatus {
+            account_id: "sales".into(),
+            state: ChannelState::AuthFailed,
+            error: Some("Discord refused the bot token".into()),
+            revision: Some(7),
+        });
+        assert_eq!(
+            serde_json::to_string(&frame).expect("json"),
+            r#"{"kind":"status","account_id":"sales","state":"auth_failed","error":"Discord refused the bot token","revision":7}"#
+        );
+        let connected = ChannelFrame::Status(ChannelStatus {
+            account_id: "sales".into(),
+            state: ChannelState::Connected,
+            error: None,
+            revision: Some(7),
+        });
+        assert_eq!(
+            serde_json::to_string(&connected).expect("json"),
+            r#"{"kind":"status","account_id":"sales","state":"connected","revision":7}"#
+        );
+    }
 }

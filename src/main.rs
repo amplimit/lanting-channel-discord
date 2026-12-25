@@ -15,6 +15,9 @@
 //! - **lanting to Discord.** Replies as text (split under Discord's limit),
 //!   files, buttons and select menus, in the private channel, the
 //!   channel or the thread they are for. No mention pings anyone.
+//! - **Two modes.** With a config file that holds the bot token, as an
+//!   operator sets it up; or managed by the gateway (lanting issue #519),
+//!   which runs it and sends it the bot token ([`managed`]).
 
 #![forbid(unsafe_code)]
 
@@ -22,14 +25,16 @@ mod config;
 mod discord;
 mod gateway;
 mod lanting_ws;
+mod managed;
 mod text;
 mod types;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,10 +62,11 @@ use twilight_model::oauth::ApplicationFlags;
 use crate::config::Config;
 use crate::discord::Discord;
 use crate::gateway::Gateway;
-use crate::lanting_ws::{WsClient, WsConfig};
+use crate::lanting_ws::{Address, Delivered, WsClient, WsConfig};
+use crate::managed::{Checked, Link, Reporter};
 use crate::types::{
     Attachment, ChannelFrame, ChannelGroup, ChannelInbound, ChannelMessageContent, ChannelOutbound,
-    ChannelPlace,
+    ChannelPlace, ChannelState,
 };
 
 #[derive(Debug, Parser)]
@@ -70,19 +76,28 @@ use crate::types::{
     version
 )]
 struct Cli {
-    /// The daemon's TOML config file (see README).
-    #[arg(
-        long,
-        env = "LANTING_DC_CONFIG",
-        default_value = "/etc/lanting-channel-discord/config.toml"
-    )]
-    config: PathBuf,
+    /// The daemon's TOML config file (see README); by default
+    /// /etc/lanting-channel-discord/config.toml. Without it and with
+    /// `LANTING_MANAGED=1`, the gateway manages the daemon.
+    #[arg(long, env = "LANTING_DC_CONFIG")]
+    config: Option<PathBuf>,
     /// Where the daemon keeps the last reply it delivered, to resume from
     /// after a restart. Defaults to `<account_id>.state.json` in systemd's
     /// `StateDirectory`, else next to the config file.
     #[arg(long, env = "LANTING_DC_STATE")]
     state: Option<PathBuf>,
+    /// Print what this release supports, as JSON, and exit: read by
+    /// `lanting channel install`.
+    #[arg(long)]
+    capabilities: bool,
 }
+
+/// The config file read when none is named, outside managed mode.
+const DEFAULT_CONFIG: &str = "/etc/lanting-channel-discord/config.toml";
+
+/// What `--capabilities` prints: managed mode (lanting issue #519), as the
+/// other adapters say it.
+const CAPABILITIES: &str = r#"{"managed":1}"#;
 
 /// The id prefix of everything this adapter names: `discord:`.
 const PREFIX: &str = "discord:";
@@ -98,51 +113,214 @@ static SEES_ALL: AtomicBool = AtomicBool::new(false);
 static GATEWAY_GROUPS: AtomicBool = AtomicBool::new(false);
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    init_tracing();
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config)
-        .with_context(|| format!("loading config from {}", cli.config.display()))?;
+    if cli.capabilities {
+        println!("{CAPABILITIES}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    init_tracing();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if cli.config.is_none() && managed::requested(|name| std::env::var(name).ok())? {
+        return match run_managed(&cli).await {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            // Not a failure: systemd starts it again with the new settings.
+            Err(e) if e.downcast_ref::<managed::Restart>().is_some() => {
+                warn!("{e:#}");
+                Ok(ExitCode::from(managed::RESTART_CODE))
+            }
+            Err(e) => Err(e),
+        };
+    }
+    run_configured(&cli).await.map(|()| ExitCode::SUCCESS)
+}
+
+/// With a config file: the bot token is the daemon's own.
+async fn run_configured(cli: &Cli) -> Result<()> {
+    let config = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
+    let cfg = Config::load(&config)
+        .with_context(|| format!("loading config from {}", config.display()))?;
     info!(
-        config = %cli.config.display(),
+        config = %config.display(),
         gateway = %cfg.lanting_gateway,
         channel = %cfg.channel_id,
         account = %cfg.account_id,
         "lanting-channel-discord starting"
     );
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let http = Arc::new(twilight_http::Client::new(cfg.bot_token.clone()));
     let dc = identify(&http).await?;
-    let sees_all = SEES_ALL.load(Ordering::Relaxed);
 
+    let address = Address::Url(cfg.lanting_gateway.clone());
     let gateway = Gateway::new(
-        &cfg.lanting_gateway,
+        &address,
         &cfg.adapter_token,
         &cfg.channel_id,
         &cfg.account_id,
     )
     .context("lanting gateway client init")?;
-    let state = cli.state.clone().or_else(|| {
-        let dir = std::env::var("STATE_DIRECTORY")
-            .ok()
-            .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .or_else(|| cli.config.parent().map(std::path::Path::to_path_buf))?;
-        Some(lanting_ws::Delivered::file_in(&dir, &cfg.account_id))
-    });
-    let delivered = Arc::new(lanting_ws::Delivered::load(state, &cfg.account_id));
+    let state = state_file(cli.state.as_deref(), config.parent(), &cfg.account_id);
+    let delivered = Arc::new(Delivered::load(state, &cfg.account_id));
     let WsClient {
         outbound_tx,
         inbound_rx,
     } = WsClient::spawn(WsConfig {
-        gateway_url: cfg.lanting_gateway.clone(),
+        address,
         adapter_token: cfg.adapter_token.clone(),
         channel_id: cfg.channel_id.clone(),
         account_id: cfg.account_id.clone(),
         delivered: Arc::clone(&delivered),
+        managed: false,
     });
+    let link = Link {
+        to_lanting: outbound_tx.clone(),
+        from_lanting: inbound_rx,
+    };
+    let serving = serve(
+        cfg.bot_token.clone(),
+        dc,
+        gateway,
+        cfg.account_id.clone(),
+        link,
+        delivered,
+        None,
+    );
+    let ended = tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received Ctrl-C, shutting down");
+            Ok(())
+        }
+        ended = serving => ended,
+    };
+    drop(outbound_tx);
+    ended
+}
 
+/// Managed by the gateway (lanting issue #519): where it is, the account
+/// and the adapter token from its environment file, the bot token from it
+/// over the WebSocket.
+async fn run_managed(cli: &Cli) -> Result<()> {
+    let env = managed::Env::read(|name| std::env::var(name).ok())?;
+    info!(
+        gateway = %env.address,
+        channel = %env.channel_id,
+        account = %env.account_id,
+        "lanting-channel-discord starting, managed by the gateway"
+    );
+    let state = state_file(cli.state.as_deref(), None, &env.account_id);
+    if state.is_none() {
+        warn!(
+            "neither STATE_DIRECTORY nor --state is set: a restart does not resume from the last \
+             reply delivered"
+        );
+    }
+    let delivered = Arc::new(Delivered::load(state, &env.account_id));
+    let gateway = Gateway::new(
+        &env.address,
+        &env.adapter_token,
+        &env.channel_id,
+        &env.account_id,
+    )
+    .context("lanting gateway client init")?;
+    let side = DiscordSide {
+        gateway,
+        account_id: env.account_id.clone(),
+        delivered: Arc::clone(&delivered),
+    };
+    let ws = WsConfig {
+        address: env.address,
+        adapter_token: env.adapter_token,
+        channel_id: env.channel_id,
+        account_id: env.account_id,
+        delivered,
+        managed: true,
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received Ctrl-C, shutting down");
+            Ok(())
+        }
+        ended = managed::run(side, ws) => ended,
+    }
+}
+
+/// Where the last reply delivered is kept: `--state`, else
+/// `<account_id>.state.json` in systemd's `StateDirectory`, else next to
+/// the config file.
+fn state_file(
+    given: Option<&Path>,
+    config_dir: Option<&Path>,
+    account_id: &str,
+) -> Option<PathBuf> {
+    if let Some(given) = given {
+        return Some(given.to_path_buf());
+    }
+    let dir = std::env::var("STATE_DIRECTORY")
+        .ok()
+        .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| config_dir.map(Path::to_path_buf))?;
+    Some(Delivered::file_in(&dir, account_id))
+}
+
+/// The Discord side in managed mode.
+struct DiscordSide {
+    gateway: Gateway,
+    account_id: String,
+    delivered: Arc<Delivered>,
+}
+
+impl managed::Platform for DiscordSide {
+    type Ready = Discord;
+
+    fn check(&self, token: &str) -> impl Future<Output = Checked<Discord>> {
+        let http = Arc::new(twilight_http::Client::new(token.to_string()));
+        async move {
+            match who(&http).await {
+                Ok((app, me)) => match identified(&http, &app, &me) {
+                    Ok(dc) => Checked::Taken(dc),
+                    Err(e) => Checked::Failed(e),
+                },
+                Err(e) if unauthorized(&e) => Checked::Refused,
+                Err(e) => Checked::Failed(e),
+            }
+        }
+    }
+
+    fn serve(
+        &self,
+        token: String,
+        dc: Discord,
+        link: Link,
+        status: Arc<Reporter>,
+    ) -> impl Future<Output = Result<()>> {
+        serve(
+            token,
+            dc,
+            self.gateway.clone(),
+            self.account_id.clone(),
+            link,
+            Arc::clone(&self.delivered),
+            Some(status),
+        )
+    }
+}
+
+/// The Discord side, in either mode: Discord's gateway to lanting and
+/// lanting's replies to Discord, until one of them ends.
+async fn serve(
+    token: String,
+    dc: Discord,
+    gateway: Gateway,
+    account_id: String,
+    link: Link,
+    delivered: Arc<Delivered>,
+    status: Option<Arc<Reporter>>,
+) -> Result<()> {
+    let sees_all = SEES_ALL.load(Ordering::Relaxed);
     let cache = Arc::new(
         DefaultInMemoryCache::builder()
             .resource_types(ResourceType::CHANNEL | ResourceType::GUILD | ResourceType::ROLE)
@@ -164,45 +342,38 @@ async fn main() -> Result<()> {
     if sees_all {
         intents |= Intents::MESSAGE_CONTENT;
     }
-    let shard = Shard::new(ShardId::ONE, cfg.bot_token.clone(), intents);
+    let shard = Shard::new(ShardId::ONE, token, intents);
     let ctx = Ctx {
         dc: dc.clone(),
         gateway: gateway.clone(),
         cache: Arc::clone(&cache),
         typing: typing.clone(),
-        account_id: cfg.account_id.clone(),
-        to_lanting: outbound_tx.clone(),
+        account_id,
+        to_lanting: link.to_lanting,
         seq: Arc::new(AtomicU64::new(0)),
         workers: Workers::default(),
+        status,
     };
     let inbound_task = tokio::spawn(discord_inbound_loop(shard, ctx));
     let outbound_task = tokio::spawn(lanting_outbound_loop(
-        dc, gateway, inbound_rx, typing, delivered,
+        dc,
+        gateway,
+        link.from_lanting,
+        typing,
+        delivered,
     ));
     // A loop that ends is an error, so systemd restarts the daemon.
-    let ended = tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("received Ctrl-C, shutting down");
-            Ok(())
-        }
+    tokio::select! {
         r = inbound_task => Err(anyhow::anyhow!("the Discord connection ended: {r:?}")),
         r = outbound_task => Err(anyhow::anyhow!("the lanting outbound loop ended: {r:?}")),
-    };
-    drop(outbound_tx);
-    ended
+    }
 }
 
 /// Who the bot is, and whether it may read every message ([`SEES_ALL`]);
 /// tried again until Discord answers, but for a token it refuses.
 async fn identify(http: &Arc<twilight_http::Client>) -> Result<Discord> {
     let (app, me) = loop {
-        let found = async {
-            let app = http.current_user_application().await?.model().await?;
-            let me = http.current_user().await?.model().await?;
-            anyhow::Ok((app, me))
-        }
-        .await;
-        match found {
+        match who(http).await {
             Ok(found) => break found,
             Err(e) if unauthorized(&e) => {
                 return Err(e).context("Discord refused the bot token");
@@ -213,6 +384,28 @@ async fn identify(http: &Arc<twilight_http::Client>) -> Result<Discord> {
             }
         }
     };
+    identified(http, &app, &me)
+}
+
+/// The bot's application and user, as Discord answers for its token.
+async fn who(
+    http: &twilight_http::Client,
+) -> Result<(
+    twilight_model::oauth::Application,
+    twilight_model::user::CurrentUser,
+)> {
+    let app = http.current_user_application().await?.model().await?;
+    let me = http.current_user().await?.model().await?;
+    Ok((app, me))
+}
+
+/// The bot, once Discord said who it is: whether it may read every
+/// message is kept in [`SEES_ALL`].
+fn identified(
+    http: &Arc<twilight_http::Client>,
+    app: &twilight_model::oauth::Application,
+    me: &twilight_model::user::CurrentUser,
+) -> Result<Discord> {
     let flags = app.flags.unwrap_or_else(ApplicationFlags::empty);
     let sees_all = flags.intersects(
         ApplicationFlags::GATEWAY_MESSAGE_CONTENT
@@ -256,6 +449,8 @@ struct Ctx {
     to_lanting: tokio::sync::mpsc::Sender<ChannelFrame>,
     seq: Arc<AtomicU64>,
     workers: Workers,
+    /// In managed mode: how the Discord side is doing, for the gateway.
+    status: Option<Arc<Reporter>>,
 }
 
 /// A worker for each channel with messages to pass on, so a channel's
@@ -330,8 +525,18 @@ static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 /// Discord to lanting: every event updates the cache; messages and
 /// interactions go on. The shard reconnects and resumes on its own; it
 /// ends only when Discord closes it for good (a token refused, an intent
-/// not allowed).
+/// not allowed). In managed mode, the gateway is told as it connects,
+/// connects again, and ends.
 async fn discord_inbound_loop(mut shard: Shard, ctx: Ctx) -> Result<()> {
+    let report = |state: ChannelState, error: Option<String>| {
+        let status = ctx.status.clone();
+        async move {
+            if let Some(status) = status {
+                status.report(state, error.as_deref()).await;
+            }
+        }
+    };
+    let mut closed: Option<u16> = None;
     let wanted = EventTypeFlags::READY
         | EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_UPDATE
@@ -367,7 +572,17 @@ async fn discord_inbound_loop(mut shard: Shard, ctx: Ctx) -> Result<()> {
         };
         ctx.cache.update(&event);
         match event {
-            Event::Ready(ready) => info!(guilds = ready.guilds.len(), "discord gateway ready"),
+            Event::Ready(ready) => {
+                info!(guilds = ready.guilds.len(), "discord gateway ready");
+                report(ChannelState::Connected, None).await;
+            }
+            Event::Resumed => report(ChannelState::Connected, None).await,
+            Event::GatewayClose(frame) => {
+                closed = frame.map(|f| f.code);
+                if !closed.is_some_and(fatal_close) {
+                    report(ChannelState::Connecting, None).await;
+                }
+            }
             Event::MessageCreate(m) => ctx.workers.pass(&ctx, m),
             Event::InteractionCreate(i) => {
                 let ctx = ctx.clone();
@@ -376,7 +591,43 @@ async fn discord_inbound_loop(mut shard: Shard, ctx: Ctx) -> Result<()> {
             _ => {}
         }
     }
-    anyhow::bail!("Discord closed the gateway connection for good (a token or intent refused)")
+    let (state, error) = match closed {
+        Some(AUTHENTICATION_FAILED) => (
+            ChannelState::AuthFailed,
+            "Discord refused the bot token".to_string(),
+        ),
+        Some(code @ (INVALID_INTENTS | DISALLOWED_INTENTS)) => (
+            ChannelState::Failed,
+            format!(
+                "Discord refused the intents the bot asked for (close code {code}): check \
+                 Privileged Gateway Intents in the Developer Portal"
+            ),
+        ),
+        Some(code) => (
+            ChannelState::Failed,
+            format!("Discord closed the gateway connection for good (close code {code})"),
+        ),
+        None => (
+            ChannelState::Failed,
+            "Discord closed the gateway connection for good".to_string(),
+        ),
+    };
+    report(state, Some(error.clone())).await;
+    anyhow::bail!("{error}")
+}
+
+/// Discord's close codes the adapter tells apart.
+const AUTHENTICATION_FAILED: u16 = 4004;
+const INVALID_INTENTS: u16 = 4013;
+const DISALLOWED_INTENTS: u16 = 4014;
+
+/// Whether Discord's close `code` ends the connection for good, as twilight
+/// takes it: the shard does not connect again.
+fn fatal_close(code: u16) -> bool {
+    matches!(
+        code,
+        AUTHENTICATION_FAILED | 4010 | 4011 | 4012 | INVALID_INTENTS | DISALLOWED_INTENTS
+    )
 }
 
 /// Where a server message was written, as the gateway names it.
@@ -1419,7 +1670,11 @@ async fn lanting_outbound_loop(
             ChannelFrame::Writing(w) => chats.writing(w),
             ChannelFrame::Outbound(o) => chats.outbound(o),
             ChannelFrame::Pong => {}
-            ChannelFrame::Inbound(_) | ChannelFrame::Resume(_) | ChannelFrame::Ping => {
+            ChannelFrame::Inbound(_)
+            | ChannelFrame::Resume(_)
+            | ChannelFrame::Ping
+            | ChannelFrame::Settings(_)
+            | ChannelFrame::Status(_) => {
                 debug!("dropping a frame the gateway does not send");
             }
         }
@@ -3022,7 +3277,13 @@ mod tests {
             Id::new(2),
         )
         .expect("client");
-        let gateway = Gateway::new("ws://127.0.0.1:9", "t", "discord", "dc").expect("gateway");
+        let gateway = Gateway::new(
+            &Address::Url("ws://127.0.0.1:9".into()),
+            "t",
+            "discord",
+            "dc",
+        )
+        .expect("gateway");
         let typing = Typing::new(|_| Box::pin(async {}));
         let d = std::env::temp_dir().join(format!("lanting-dc-workers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

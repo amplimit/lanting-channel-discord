@@ -13,6 +13,9 @@
 //! - heartbeat via `ChannelFrame::Ping` / `Pong`
 //! - `writing=true` in the upgrade: replies come as they are written
 //!   (`ChannelFrame::Writing`, lanting issue #325) from a gateway that does so
+//! - `managed=true` in the upgrade, in managed mode (lanting issue #519): the
+//!   gateway sends the chat app's settings, and the connection is over the
+//!   gateway's Unix socket when it runs the adapter
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,7 +23,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -44,22 +48,47 @@ const OUTBOUND_CAPACITY: usize = 128;
 /// task applies backpressure naturally.
 const INBOUND_CAPACITY: usize = 128;
 
+/// Where the gateway is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    /// Its WebSocket URL, as `lanting_gateway` or `LANTING_GATEWAY` names it.
+    Url(String),
+    /// Its Unix socket, `LANTING_GATEWAY_SOCKET`: what an adapter the
+    /// gateway runs connects to, and the only way it gets in.
+    Socket(PathBuf),
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(url) => f.write_str(url),
+            Self::Socket(path) => write!(f, "unix:{}", path.display()),
+        }
+    }
+}
+
+/// The URL of the upgrade over the Unix socket: the gateway takes any host.
+const SOCKET_URL: &str = "ws://localhost/";
+
 #[derive(Clone)]
 pub struct WsConfig {
-    pub gateway_url: String,
+    pub address: Address,
     pub adapter_token: String,
     pub channel_id: String,
     pub account_id: String,
     pub delivered: Arc<Delivered>,
+    /// Ask for the chat app's settings (`managed=true`).
+    pub managed: bool,
 }
 
 // The token is not shown.
 impl std::fmt::Debug for WsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsConfig")
-            .field("gateway_url", &self.gateway_url)
+            .field("address", &self.address)
             .field("channel_id", &self.channel_id)
             .field("account_id", &self.account_id)
+            .field("managed", &self.managed)
             .finish_non_exhaustive()
     }
 }
@@ -295,15 +324,23 @@ async fn connection_loop(
         match connect(&cfg).await {
             Ok(ws) => {
                 info!(
-                    gateway = %cfg.gateway_url,
+                    gateway = %cfg.address,
                     channel = %cfg.channel_id,
                     account = %cfg.account_id,
                     since = ?cfg.delivered.since(),
+                    managed = cfg.managed,
                     "lanting WS connected"
                 );
                 backoff = RECONNECT_BACKOFF_MIN;
 
-                let outcome = run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await;
+                let outcome = match ws {
+                    Connected::Tcp(ws) => {
+                        run_session(*ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
+                    }
+                    Connected::Unix(ws) => {
+                        run_session(*ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
+                    }
+                };
                 match outcome {
                     SessionEnd::OutboundClosed => {
                         info!("lanting WS: outbound channel closed; daemon shutting down");
@@ -326,10 +363,43 @@ async fn connection_loop(
     }
 }
 
-async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-    // Build the WS URL with query params per spec §3.1.
-    let mut url = url::Url::parse(&cfg.gateway_url)
-        .with_context(|| format!("parse lanting_gateway URL {:?}", cfg.gateway_url))?;
+/// A connection to the gateway, over TCP or its Unix socket.
+enum Connected {
+    Tcp(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+    Unix(Box<WebSocketStream<UnixStream>>),
+}
+
+async fn connect(cfg: &WsConfig) -> Result<Connected> {
+    let req = upgrade_request(cfg)?;
+    match &cfg.address {
+        Address::Url(_) => {
+            let (ws, _resp) = tokio_tungstenite::connect_async(req)
+                .await
+                .context("WS upgrade")?;
+            Ok(Connected::Tcp(Box::new(ws)))
+        }
+        Address::Socket(path) => {
+            let stream = UnixStream::connect(path)
+                .await
+                .with_context(|| format!("connecting to {}", path.display()))?;
+            let (ws, _resp) = tokio_tungstenite::client_async(req, stream)
+                .await
+                .context("WS upgrade")?;
+            Ok(Connected::Unix(Box::new(ws)))
+        }
+    }
+}
+
+/// The upgrade to `/api/v1/channel` per spec §3.1, with the adapter token.
+fn upgrade_request(
+    cfg: &WsConfig,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let base = match &cfg.address {
+        Address::Url(url) => url.as_str(),
+        Address::Socket(_) => SOCKET_URL,
+    };
+    let mut url =
+        url::Url::parse(base).with_context(|| format!("parse lanting_gateway URL {base:?}"))?;
     // Replace any existing path; spec mandates `/api/v1/channel`.
     url.set_path("/api/v1/channel");
     // Replies are shown as they are written (lanting issue #325): a gateway
@@ -345,6 +415,11 @@ async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStr
         url.query_pairs_mut()
             .append_pair("since", &since.to_string());
     }
+    // The chat app's settings, which only a chat app the gateway keeps has
+    // (lanting issue #519).
+    if cfg.managed {
+        url.query_pairs_mut().append_pair("managed", "true");
+    }
 
     let mut req = url
         .as_str()
@@ -355,10 +430,7 @@ async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStr
         HeaderValue::from_str(&cfg.adapter_token)
             .context("adapter_token contains non-ASCII or control chars")?,
     );
-    let (ws, _resp) = tokio_tungstenite::connect_async(req)
-        .await
-        .context("WS upgrade")?;
-    Ok(ws)
+    Ok(req)
 }
 
 enum SessionEnd {
@@ -370,8 +442,8 @@ enum SessionEnd {
     WsError(tokio_tungstenite::tungstenite::Error),
 }
 
-async fn run_session(
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
     outbound_rx: &mut mpsc::Receiver<ChannelFrame>,
     inbound_tx: &mpsc::Sender<ChannelFrame>,
     delivered: &Delivered,
@@ -409,7 +481,14 @@ async fn run_session(
                         let parsed: ChannelFrame = match serde_json::from_str(&t) {
                             Ok(f) => f,
                             Err(e) => {
-                                warn!(error = %e, "lanting WS: malformed frame; skipping");
+                                // Not the parser's message: it may quote a
+                                // value of the frame, such as a secret.
+                                warn!(
+                                    category = ?e.classify(),
+                                    line = e.line(),
+                                    column = e.column(),
+                                    "lanting WS: malformed frame; skipping"
+                                );
                                 continue;
                             }
                         };

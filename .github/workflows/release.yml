@@ -102,6 +102,11 @@ jobs:
             || { echo "::error::$bin is not statically linked"; exit 1; }
           if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
             "$bin" --version
+            # What `lanting channel install` reads (lanting issue #519).
+            caps="$("$bin" --capabilities)"
+            echo "capabilities: $caps"
+            echo "$caps" | jq -e '.managed == 1' >/dev/null \
+              || { echo "::error::$bin --capabilities does not say it runs managed"; exit 1; }
           fi
 
       - name: package
@@ -141,6 +146,40 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: sign the archives with minisign
+        # `lanting channel install` checks `<archive>.minisig` with the
+        # release key Lanting ships (lanting issues #519, #520). A tagged
+        # release is always signed: without MINISIGN_SECRET_KEY in the
+        # repository's secrets it fails. MINISIGN_PASSWORD may be empty (a
+        # key made without one).
+        if: github.ref_type == 'tag'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set: a tagged release must be signed"
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          key="$RUNNER_TEMP/minisign.key"
+          pub="$RUNNER_TEMP/minisign.pub"
+          trap 'rm -f "$key" "$pub"' EXIT
+          ( umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key" )
+          # minisign reads the key's password from stdin when it is not a
+          # terminal; an empty one is an empty line.
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -R -s "$key" -p "$pub"
+          echo "signing with:"
+          cat "$pub"
+          for archive in dist/*.tar.gz; do
+            printf '%s\n' "$MINISIGN_PASSWORD" \
+              | minisign -S -s "$key" -m "$archive" -x "$archive.minisig"
+            # Checked with the public key of the key it was signed with.
+            minisign -V -p "$pub" -m "$archive" -x "$archive.minisig"
+          done
+          ls -lh dist
 
       - name: create the release, or upload to the one that exists
         env:
