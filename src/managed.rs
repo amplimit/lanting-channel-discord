@@ -628,20 +628,20 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let asked = Arc::new(Mutex::new(None));
             let seen = Arc::clone(&asked);
-            let ws = tokio_tungstenite::accept_hdr_async(
-                stream,
-                move |req: &Request, resp: Response| {
-                    let token = req
-                        .headers()
-                        .get("X-Adapter-Token")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    *seen.lock().unwrap() = Some((req.uri().to_string(), token));
-                    Ok(resp)
-                },
-            )
-            .await
-            .unwrap();
+            // Its error is tungstenite's refusal, as its callback has it.
+            #[allow(clippy::result_large_err)]
+            let look = move |req: &Request, resp: Response| {
+                let token = req
+                    .headers()
+                    .get("X-Adapter-Token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                *seen.lock().unwrap() = Some((req.uri().to_string(), token));
+                Ok(resp)
+            };
+            let ws = tokio_tungstenite::accept_hdr_async(stream, look)
+                .await
+                .unwrap();
             let (uri, token) = asked.lock().unwrap().take().unwrap();
             assert!(uri.starts_with("/api/v1/channel?"), "{uri}");
             for part in ["channel=discord", "account=sales", "managed=true"] {
