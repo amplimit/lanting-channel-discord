@@ -1,13 +1,16 @@
 //! The lanting gateway's HTTP side for this adapter (lanting issue #106): a file
 //! a Discord user sends goes to the gateway before the message that
 //! carries it, and a file an agent sends is fetched from it. Both carry
-//! the adapter token, which goes nowhere but the gateway's file paths.
+//! the adapter token, which goes nowhere but the gateway's file paths. An
+//! adapter the gateway runs sends and fetches them over its Unix socket
+//! (lanting issue #519), as it connects.
 
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use reqwest::header::CONTENT_TYPE;
 
+use crate::lanting_ws::Address;
 use crate::types::{Attachment, ChannelGroup};
 
 /// The largest file passed either way: the gateway's limit.
@@ -26,26 +29,21 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// For the gateway whose WebSocket is at `ws_url`, as `lanting_gateway`
-    /// names it.
-    pub fn new(ws_url: &str, token: &str, channel: &str, account: &str) -> Result<Self> {
-        let mut base = url::Url::parse(ws_url)
-            .with_context(|| format!("parse lanting_gateway URL {ws_url:?}"))?;
-        let scheme = match base.scheme() {
-            "ws" | "http" => "http",
-            "wss" | "https" => "https",
-            other => bail!("lanting_gateway has the scheme {other:?}; use ws:// or wss://"),
-        };
-        base.set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("lanting_gateway cannot use {scheme}"))?;
-        base.set_path("/");
-        base.set_query(None);
-        base.set_fragment(None);
-        let http = reqwest::Client::builder()
+    /// For the gateway at `address`: its WebSocket URL, as `lanting_gateway`
+    /// names it, or its Unix socket.
+    pub fn new(address: &Address, token: &str, channel: &str, account: &str) -> Result<Self> {
+        let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(180))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("build reqwest client")?;
+            .redirect(reqwest::redirect::Policy::none());
+        let (base, builder) = match address {
+            Address::Url(ws_url) => (http_base(ws_url)?, builder),
+            // Any host: the gateway takes the requests on its socket as such.
+            Address::Socket(path) => (
+                url::Url::parse("http://localhost/").context("the socket's base URL")?,
+                builder.unix_socket(path.clone()),
+            ),
+        };
+        let http = builder.build().context("build reqwest client")?;
         Ok(Self {
             http,
             base,
@@ -161,6 +159,23 @@ impl Gateway {
     }
 }
 
+/// The gateway's HTTP base for its WebSocket URL `ws_url`.
+fn http_base(ws_url: &str) -> Result<url::Url> {
+    let mut base =
+        url::Url::parse(ws_url).with_context(|| format!("parse lanting_gateway URL {ws_url:?}"))?;
+    let scheme = match base.scheme() {
+        "ws" | "http" => "http",
+        "wss" | "https" => "https",
+        other => bail!("lanting_gateway has the scheme {other:?}; use ws:// or wss://"),
+    };
+    base.set_scheme(scheme)
+        .map_err(|()| anyhow::anyhow!("lanting_gateway cannot use {scheme}"))?;
+    base.set_path("/");
+    base.set_query(None);
+    base.set_fragment(None);
+    Ok(base)
+}
+
 /// `<agent>/<file>` of a path `/api/v1/channel/files/<agent>/<file>`,
 /// both plain ids, or `None` for any other path.
 fn files_path(path: &str) -> Option<&str> {
@@ -197,7 +212,7 @@ mod tests {
     #[test]
     fn the_http_base_follows_the_websocket_url() {
         let g = Gateway::new(
-            "wss://lanting.example.com/some/path?q=1",
+            &Address::Url("wss://lanting.example.com/some/path?q=1".into()),
             "t",
             "discord",
             "bot",
@@ -208,6 +223,17 @@ mod tests {
             url.as_str(),
             "https://lanting.example.com/api/v1/channel/files/a/b?channel=discord&account=bot"
         );
-        assert!(Gateway::new("ftp://h", "t", "c", "a").is_err());
+        assert!(Gateway::new(&Address::Url("ftp://h".into()), "t", "c", "a").is_err());
+        let over_socket = Gateway::new(
+            &Address::Socket("/run/lanting/channel.sock".into()),
+            "t",
+            "discord",
+            "bot",
+        )
+        .expect("gateway");
+        assert_eq!(
+            over_socket.files_url("").expect("url").as_str(),
+            "http://localhost/api/v1/channel/files?channel=discord&account=bot"
+        );
     }
 }
