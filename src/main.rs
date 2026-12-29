@@ -435,7 +435,19 @@ fn init_tracing() {
 /// Whether Discord refused the token (401).
 fn unauthorized(e: &anyhow::Error) -> bool {
     e.downcast_ref::<twilight_http::Error>()
-        .is_some_and(|e| matches!(e.kind(), twilight_http::error::ErrorType::Unauthorized))
+        .is_some_and(|e| refuses_token(e.kind()))
+}
+
+/// Whether `kind` says the token is refused: Discord's 401 itself, or
+/// twilight's own `Unauthorized`, which it gives for the requests after one
+/// without sending them.
+fn refuses_token(kind: &twilight_http::error::ErrorType) -> bool {
+    use twilight_http::error::ErrorType;
+    match kind {
+        ErrorType::Unauthorized => true,
+        ErrorType::Response { status, .. } => status.get() == 401,
+        _ => false,
+    }
 }
 
 /// What the Discord side shares.
@@ -2891,6 +2903,46 @@ mod tests {
             panic!("a row");
         };
         assert_eq!(first.components.len(), 5);
+    }
+
+    /// How an HTTP client of a Discord that answers every request with
+    /// `status` fails to say who the bot is.
+    async fn who_fails(status: &'static str) -> anyhow::Error {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => break,
+                    }
+                }
+                let body = r#"{"message": "said by Discord", "code": 0}"#;
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let http = twilight_http::Client::builder()
+            .token("a.b.c".to_string())
+            .proxy(address, true)
+            .build();
+        who(&http).await.expect_err("an error")
+    }
+
+    #[tokio::test]
+    async fn a_401_from_discord_is_a_refused_token_and_other_answers_are_not() {
+        assert!(unauthorized(&who_fails("401 Unauthorized").await));
+        assert!(!unauthorized(&who_fails("403 Forbidden").await));
     }
 
     #[test]
